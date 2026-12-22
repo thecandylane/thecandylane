@@ -1,15 +1,16 @@
 #!/usr/bin/env python3
 # Builds card.svg: stack, contributions, languages, merged pull requests and tokens, in schliewesystems.com's phosphor style.
-# Data: GitHub's GraphQL API through the gh CLI, tokenhub's stats on this Mac, and the Mac mini's Claude Code stats cache over ssh.
+# Data: GitHub's GraphQL API through the gh CLI, tokenhub on this Mac, the mini and server over ssh, and OpenRouter activity.
 # Usage: python3 card.py   (update.sh loads local.env, runs it every 6 hours and pushes the result)
-import base64, datetime as dt, html, json, os, subprocess, sys
+import base64, datetime as dt, fcntl, html, http.client, json, os, subprocess, sys, tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 LOGIN = 'thecandylane'
 FONT = os.environ.get('TEMPLE8', os.path.expanduser('~/Dev/code/jack-site/public/fonts/temple8.woff'))
 TOKENHUB = os.environ.get('TOKENHUB_DIR', os.path.expanduser('~/Dev/tokenhub'))
 MINI = os.environ.get('MINI_SSH')  # user@host for the Mac mini; set in local.env, which stays off GitHub
-TOKEN_GOAL = 100e9
+SERVER = os.environ.get('SERVER_SSH')
+TOKEN_GOAL = 250e9
 BG, FG, MUTED, ACCENT, FRAME = '#030d07', '#c8f5d3', '#5d8f6a', '#5dff8a', '#174224'
 
 
@@ -59,29 +60,181 @@ def streaks(days, today):
     return cur, best
 
 
-def tokens():
-    """tokenhub's all-time count on this Mac plus the mini's Claude Code stats; a machine that can't be read keeps its last value."""
-    path = os.path.join(HERE, 'tokens.json')
-    last = json.load(open(path)) if os.path.exists(path) else {}
-    out = dict(last)
+def macbook_tokens():
+    """Use tokenhub's latest daily observations and preserve its OpenRouter breakdown in UTC."""
+    sys.path.insert(0, TOKENHUB)
     try:
-        sys.path.insert(0, TOKENHUB); import stats
-        r = stats.compute(period='all')
-        out['macbook'] = r['tokens_cc'] or r['tokens']
-    except Exception as e:
-        print('tokenhub not read:', e, file=sys.stderr)
+        import daily
+        rows = daily.refresh(machine='macbook')
+    finally:
+        sys.path.pop(0)
+    by_day = {}
+    for (day, source, model), count in rows.items():
+        if source == 'openrouter':
+            by_day[day] = by_day.get(day, 0) + count
+    return sum(rows.values()), by_day
+
+
+def mini_tokens():
     read = ('import json,os;d=json.load(open(os.path.expanduser("~/.claude/stats-cache.json")));'
             'print(sum(u.get(k,0) for u in d["modelUsage"].values() for k in ("inputTokens","outputTokens","cacheReadInputTokens","cacheCreationInputTokens")))')
-    try:
-        if not MINI:
-            raise RuntimeError('MINI_SSH not set')
-        p = subprocess.run(['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=8', MINI, f"python3 -c '{read}'"],
-                           capture_output=True, text=True, timeout=30)
-        out['mini'] = int(p.stdout.strip())
-    except Exception as e:
-        print('mini not read:', e, file=sys.stderr)
-    json.dump(out, open(path, 'w'), indent=1)
+    if not MINI:
+        raise RuntimeError('MINI_SSH not set')
+    p = subprocess.run(['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=8', MINI, f"python3 -c '{read}'"],
+                       capture_output=True, text=True, timeout=30, check=True)
+    return int(p.stdout.strip())
+
+
+def server_tokens():
+    if not SERVER:
+        raise RuntimeError('SERVER_SSH not set')
+    with open(os.path.join(HERE, 'server_tokens.py')) as f:
+        script = f.read()
+    p = subprocess.run(['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=8', SERVER, 'python3 -'],
+                       input=script, capture_output=True, text=True, timeout=120, check=True)
+    data = json.loads(p.stdout)
+    if not isinstance(data, dict):
+        raise ValueError('invalid server counts')
+    return {name: data.get(name) for name in ('claude', 'codex')}
+
+
+def activity_days(data, today):
+    """OpenRouter aggregates by endpoint. Sum prompt+completion once per completed UTC day."""
+    rows = data['data']
+    if not isinstance(rows, list):
+        raise ValueError('invalid activity data')
+    out = {}
+    for row in rows:
+        day = dt.date.fromisoformat(row['date'])
+        if not today - dt.timedelta(days=30) <= day < today:
+            continue
+        prompt, completion = row['prompt_tokens'], row['completion_tokens']
+        if not all(isinstance(n, int) and not isinstance(n, bool) and n >= 0 for n in (prompt, completion)):
+            raise ValueError('invalid activity counts')
+        # Cached tokens and reasoning tokens are already components of prompt/completion.
+        out[day.isoformat()] = out.get(day.isoformat(), 0) + prompt + completion
     return out
+
+
+def openrouter_tokens():
+    key = os.environ.get('OPENROUTER_MANAGEMENT_KEY')
+    if not key:
+        raise RuntimeError('OpenRouter management key unavailable')
+    # HTTPS directly to the documented host. No redirect can forward the management key.
+    connection = http.client.HTTPSConnection('openrouter.ai', timeout=30)
+    try:
+        connection.request('GET', '/api/v1/activity', headers={'Authorization': f'Bearer {key}', 'Accept': 'application/json'})
+        response = connection.getresponse()
+        if response.status != 200:
+            raise RuntimeError(f'OpenRouter HTTP {response.status}')
+        return activity_days(json.load(response), dt.datetime.now(dt.timezone.utc).date())
+    finally:
+        connection.close()
+
+
+def tokens(path=None):
+    """Read the four sources, keeping detailed history in an ignored local file."""
+    path = os.fspath(path or os.path.join(HERE, 'tokens.json'))
+    private_path = os.path.join(os.path.dirname(os.path.abspath(path)), os.path.splitext(os.path.basename(path))[0] + '-private.json')
+    with open(path + '.lock', 'a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        old = read_cache(path)
+        state = read_cache(private_path)
+        # Migrate the old public cache once. Prefer private observations if a previous write was interrupted.
+        if not state:
+            for key in ('openrouter_days', 'openrouter_hub_days', 'server_components'):
+                if key in old:
+                    state[key] = old[key]
+            if 'server' in old and old['server'] > sum(state.get('server_components', {}).values()):
+                state['server_legacy_total'] = old['server']
+        known = state.get('totals', old)
+        out = {key: known[key] for key in ('macbook', 'mini', 'server', 'openrouter')
+               if isinstance(known.get(key), int) and not isinstance(known[key], bool) and known[key] >= 0}
+        _update_tokens(out, state)
+        # Save history first. If the process stops between the two writes, the next run can recover the totals.
+        state['totals'] = dict(out)
+        write_cache(private_path, state)
+        write_cache(path, out)
+        return out
+
+
+def read_cache(path):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except FileNotFoundError:
+        return {}
+
+
+def write_cache(path, value):
+    name = None
+    try:
+        with tempfile.NamedTemporaryFile('w', dir=os.path.dirname(os.path.abspath(path)), delete=False) as f:
+            name = f.name
+            json.dump(value, f, indent=1)
+            f.write('\n')
+        os.replace(name, path)
+    finally:
+        if name and os.path.exists(name):
+            os.unlink(name)
+
+
+def update_server(out, state, observed):
+    """Retain the highest observation of each server component/day, including expired logs."""
+    kept = state.setdefault('server_days', {})
+    legacy = state.setdefault('server_components', {})  # aggregate observations from the old format, awaiting migration
+    remainder = state.setdefault('server_unallocated', {})
+    for component in ('claude', 'codex'):
+        dates = observed.get(component)
+        if not isinstance(dates, dict):
+            continue
+        day_totals = kept.setdefault(component, {})
+        for day, count in dates.items():
+            try:
+                date = dt.date.fromisoformat(day).isoformat()
+            except (TypeError, ValueError):
+                continue
+            if isinstance(count, int) and not isinstance(count, bool) and count >= 0:
+                day_totals[date] = max(count, day_totals.get(date, 0))
+        if component in legacy:
+            # The old aggregate has no dates. Retain only the part not accounted for by the first dated observation.
+            remainder[component] = max(0, legacy.pop(component) - sum(day_totals.values()))
+    total = sum(sum(days.values()) for days in kept.values()) + sum(legacy.values()) + sum(remainder.values())
+    if 'server_legacy_total' in state and len(kept) == 2:
+        remainder['unknown'] = max(0, state.pop('server_legacy_total') - total)
+        total += remainder['unknown']
+    if kept or legacy or remainder:
+        out['server'] = max(total, state.get('server_legacy_total', 0))
+
+
+def _update_tokens(out, state):
+    hub_days = state.get('openrouter_hub_days')
+    try:
+        out['macbook'], hub_days = macbook_tokens()
+        state['openrouter_hub_days'] = hub_days
+    except Exception as e:
+        print('tokenhub not read:', type(e).__name__, file=sys.stderr)
+    try:
+        count = mini_tokens()
+        if count < 0:
+            raise ValueError('negative mini count')
+        out['mini'] = count
+    except Exception as e:
+        print('mini not read:', type(e).__name__, file=sys.stderr)
+    try:
+        observed = server_tokens()
+    except Exception as e:
+        print('server not read:', type(e).__name__, file=sys.stderr)
+        observed = {}
+    update_server(out, state, observed)
+    gross = dict(state.get('openrouter_days', {}))
+    try:
+        gross.update(openrouter_tokens())  # days outside the rolling 30-day window retain their saved observations
+        state['openrouter_days'] = gross
+    except Exception as e:
+        print('OpenRouter not read:', type(e).__name__, file=sys.stderr)
+    if 'openrouter_days' in state and hub_days is not None:
+        out['openrouter'] = sum(max(0, count - hub_days.get(day, 0)) for day, count in gross.items())
 
 
 # --- drawing ----------------------------------------------------------------------------------------------------
@@ -116,7 +269,8 @@ def bar(x, base, w, h):
 
 
 def icons(y, size=26, gap=12):
-    data = json.load(open(os.path.join(HERE, 'icons.json')))
+    with open(os.path.join(HERE, 'icons.json')) as f:
+        data = json.load(f)
     out, n = [], 0
     for i, row in enumerate(data['rows']):
         widths = [len(g) * (size + gap) - gap for g in row]
@@ -136,7 +290,8 @@ def icons(y, size=26, gap=12):
 
 def render(days, langs, merged, public, repos, tok, now):
     today = now.date()
-    font = base64.b64encode(open(FONT, 'rb').read()).decode()
+    with open(FONT, 'rb') as f:
+        font = base64.b64encode(f.read()).decode()
     last31 = [today - dt.timedelta(days=30 - i) for i in range(31)]
     counts = [days.get(d, 0) for d in last31]
     cur, best = streaks(days, today)
@@ -209,22 +364,27 @@ def render(days, langs, merged, public, repos, tok, now):
 
     # tokens
     mb, mini = tok.get('macbook', 0), tok.get('mini', 0)
-    allt = mb + mini
+    server, openrouter = tok.get('server', 0), tok.get('openrouter', 0)
+    allt = mb + mini + server + openrouter
     p.append(label(24, 706, 'TOKENS', f'measured by tokenhub · synced {now:%b %-d}'.lower()))
-    p.append(text(24, 760, f'{allt:,}', 44, FG, t8=True, glow=True))
-    p.append(text(24 + len(f'{allt:,}') * 44 + 16, 752, f'≈ {allt / 1e9:.1f} billion tokens', 13, FG))
+    number, approx = f'{allt:,}', f'≈ {allt / 1e9:.1f} billion tokens'
+    # Temple8 can use a full em per glyph; reserve the complete approximate label plus a gutter.
+    size = min(44, int((W - 48 - 16 - len(approx) * 13 * .65) / len(number)))
+    p.append(text(24, 760, number, size, FG, t8=True, glow=True))
+    p.append(text(W - 24, 752, approx, 13, FG, 'end'))
     p.append(meter(24, 778, 640, allt / TOKEN_GOAL, 12))
     p.append(text(W - 24, 789, f'{allt / 1e9:.1f}B/{TOKEN_GOAL / 1e9:.0f}B', 13, FG, 'end', t8=True))
     p.append(text(24, 812, f'macbook since aug 2026 {mb / 1e9:.1f}B · mac mini since may 2026 {mini / 1e9:.1f}B · '
-                           'an older laptop, used since oct 2025, isn\'t metered', 11))
-    hr(832)
+                           f'server {server / 1e9:.1f}B · openrouter {openrouter / 1e9:.1f}B', 11))
+    p.append(text(24, 830, 'an older laptop, used since oct 2025, isn\'t metered', 11))
+    hr(850)
 
     # footer
-    p.append(f'<rect x="24" y="851" width="6" height="6" fill="{ACCENT}"/>')
-    p.append(text(38, 858, 'regenerated every 6h on my mac', 11))
-    p.append(text(W - 24, 858, f'last sync {now:%Y-%m-%d %H:%M} utc', 11, MUTED, 'end'))
+    p.append(f'<rect x="24" y="869" width="6" height="6" fill="{ACCENT}"/>')
+    p.append(text(38, 876, 'regenerated every 6h on my mac', 11))
+    p.append(text(W - 24, 876, f'last sync {now:%Y-%m-%d %H:%M} utc', 11, MUTED, 'end'))
 
-    H = 878
+    H = 896
     summary = (f'Jack Schliewe (thecandylane). {n_icons} tools. {sum(counts):,} contributions in the last 31 days, {total:,} in all; '
                f'streak {cur} days, best {best}. {merged:,} merged pull requests. {allt / 1e9:.1f} billion tokens measured by tokenhub.')
     return f'''<svg xmlns="http://www.w3.org/2000/svg" width="{W}" height="{H}" viewBox="0 0 {W} {H}" role="img" aria-label="{esc(summary)}">
