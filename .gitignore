@@ -1,4 +1,5 @@
 local.env
 *.plist
 tokens.json.lock
+tokens-private.json
 __pycache__/

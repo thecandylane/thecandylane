@@ -1,5 +1,7 @@
 """Self-contained server counter, also sent to SERVER_SSH as `python3 -` over stdin."""
 import json
+from collections import defaultdict
+from datetime import datetime, timezone
 from pathlib import Path
 
 
@@ -14,6 +16,11 @@ def records(path):
                 continue
 
 
+def day_of(timestamp):
+    stamp = datetime.fromisoformat(timestamp.replace('Z', '+00:00'))
+    return (stamp if stamp.tzinfo else stamp.replace(tzinfo=timezone.utc)).astimezone(timezone.utc).date().isoformat()
+
+
 def claude_tokens(root):
     """Unique requests across Claude logs, using both IDs to join streaming and replayed copies."""
     root = Path(root)
@@ -26,13 +33,15 @@ def claude_tokens(root):
             if not isinstance(msg, dict) or msg.get('model') == '<synthetic>' or not isinstance(msg.get('usage'), dict):
                 continue
             ids = [(kind, value) for kind, value in (('request', row.get('requestId')), ('message', msg.get('id'))) if value]
-            if not ids:
+            if not ids or not isinstance(row.get('timestamp'), str):
                 continue
+            day = day_of(row['timestamp'])
             u = msg['usage']
             tokens = sum(u.get(k) or 0 for k in ('input_tokens', 'output_tokens', 'cache_read_input_tokens', 'cache_creation_input_tokens'))
             matches = {aliases[key] for key in ids if key in aliases}
             ident = min(matches) if matches else len(aliases) + 1
-            totals[ident] = max(tokens, *(totals[m] for m in matches)) if matches else tokens
+            prior = [totals[m] for m in matches]
+            totals[ident] = (min([day, *(d for d, _ in prior)]), max([tokens, *(n for _, n in prior)]))
             for duplicate in matches - {ident}:
                 del totals[duplicate]
                 for key, value in aliases.items():
@@ -40,7 +49,10 @@ def claude_tokens(root):
                         aliases[key] = ident
             for key in ids:
                 aliases[key] = ident
-    return sum(totals.values())
+    days = defaultdict(int)
+    for day, count in totals.values():
+        days[day] += count
+    return dict(days)
 
 
 def codex_tokens(root):
@@ -48,7 +60,7 @@ def codex_tokens(root):
     root = Path(root)
     if not root.is_dir():
         raise FileNotFoundError('Codex sessions missing')
-    seen, tokens = set(), 0
+    seen, days = set(), defaultdict(int)
     for path in sorted(root.rglob('rollout-*.jsonl')):
         previous = (0, 0)
         for row in records(path):
@@ -68,8 +80,8 @@ def codex_tokens(root):
             ident = (row['timestamp'], current)
             if ident not in seen:
                 seen.add(ident)
-                tokens += sum(delta)  # cached input and reasoning output are already included
-    return tokens
+                days[day_of(row['timestamp'])] += sum(delta)  # cached input and reasoning output are already included
+    return dict(days)
 
 
 def collect(home):

@@ -133,23 +133,85 @@ def openrouter_tokens():
 
 
 def tokens(path=None):
-    """Read all four sources and atomically retain the most recent known observations."""
+    """Read the four sources, keeping detailed history in an ignored local file."""
     path = os.fspath(path or os.path.join(HERE, 'tokens.json'))
+    private_path = os.path.join(os.path.dirname(os.path.abspath(path)), os.path.splitext(os.path.basename(path))[0] + '-private.json')
     with open(path + '.lock', 'a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        try:
-            with open(path) as f:
-                out = json.load(f)
-        except FileNotFoundError:
-            out = {}
-        return _update_tokens(path, out)
+        old = read_cache(path)
+        state = read_cache(private_path)
+        # Migrate the old public cache once. Prefer private observations if a previous write was interrupted.
+        if not state:
+            for key in ('openrouter_days', 'openrouter_hub_days', 'server_components'):
+                if key in old:
+                    state[key] = old[key]
+            if 'server' in old and old['server'] > sum(state.get('server_components', {}).values()):
+                state['server_legacy_total'] = old['server']
+        known = state.get('totals', old)
+        out = {key: known[key] for key in ('macbook', 'mini', 'server', 'openrouter')
+               if isinstance(known.get(key), int) and not isinstance(known[key], bool) and known[key] >= 0}
+        _update_tokens(out, state)
+        # Save history first. If the process stops between the two writes, the next run can recover the totals.
+        state['totals'] = dict(out)
+        write_cache(private_path, state)
+        write_cache(path, out)
+        return out
 
 
-def _update_tokens(path, out):
-    hub_days = out.get('openrouter_hub_days')
+def read_cache(path):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except FileNotFoundError:
+        return {}
+
+
+def write_cache(path, value):
+    name = None
+    try:
+        with tempfile.NamedTemporaryFile('w', dir=os.path.dirname(os.path.abspath(path)), delete=False) as f:
+            name = f.name
+            json.dump(value, f, indent=1)
+            f.write('\n')
+        os.replace(name, path)
+    finally:
+        if name and os.path.exists(name):
+            os.unlink(name)
+
+
+def update_server(out, state, observed):
+    """Retain the highest observation of each server component/day, including expired logs."""
+    kept = state.setdefault('server_days', {})
+    legacy = state.setdefault('server_components', {})  # aggregate observations from the old format, awaiting migration
+    remainder = state.setdefault('server_unallocated', {})
+    for component in ('claude', 'codex'):
+        dates = observed.get(component)
+        if not isinstance(dates, dict):
+            continue
+        day_totals = kept.setdefault(component, {})
+        for day, count in dates.items():
+            try:
+                date = dt.date.fromisoformat(day).isoformat()
+            except (TypeError, ValueError):
+                continue
+            if isinstance(count, int) and not isinstance(count, bool) and count >= 0:
+                day_totals[date] = max(count, day_totals.get(date, 0))
+        if component in legacy:
+            # The old aggregate has no dates. Retain only the part not accounted for by the first dated observation.
+            remainder[component] = max(0, legacy.pop(component) - sum(day_totals.values()))
+    total = sum(sum(days.values()) for days in kept.values()) + sum(legacy.values()) + sum(remainder.values())
+    if 'server_legacy_total' in state and len(kept) == 2:
+        remainder['unknown'] = max(0, state.pop('server_legacy_total') - total)
+        total += remainder['unknown']
+    if kept or legacy or remainder:
+        out['server'] = max(total, state.get('server_legacy_total', 0))
+
+
+def _update_tokens(out, state):
+    hub_days = state.get('openrouter_hub_days')
     try:
         out['macbook'], hub_days = macbook_tokens()
-        out['openrouter_hub_days'] = hub_days
+        state['openrouter_hub_days'] = hub_days
     except Exception as e:
         print('tokenhub not read:', type(e).__name__, file=sys.stderr)
     try:
@@ -160,37 +222,19 @@ def _update_tokens(path, out):
     except Exception as e:
         print('mini not read:', type(e).__name__, file=sys.stderr)
     try:
-        components = dict(out.get('server_components', {}))
-        known_total = bool(components) and out.get('server') == sum(components.values())
-        for name, count in server_tokens().items():
-            if isinstance(count, int) and not isinstance(count, bool) and count >= 0:
-                components[name] = count
-        if components:
-            out['server_components'] = components
-            if 'server' not in out or known_total or len(components) == 2:
-                out['server'] = sum(components.values())
+        observed = server_tokens()
     except Exception as e:
         print('server not read:', type(e).__name__, file=sys.stderr)
-    gross = dict(out.get('openrouter_days', {}))
+        observed = {}
+    update_server(out, state, observed)
+    gross = dict(state.get('openrouter_days', {}))
     try:
         gross.update(openrouter_tokens())  # days outside the rolling 30-day window retain their saved observations
-        out['openrouter_days'] = gross
+        state['openrouter_days'] = gross
     except Exception as e:
         print('OpenRouter not read:', type(e).__name__, file=sys.stderr)
-    if 'openrouter_days' in out and hub_days is not None:
+    if 'openrouter_days' in state and hub_days is not None:
         out['openrouter'] = sum(max(0, count - hub_days.get(day, 0)) for day, count in gross.items())
-    # No request bodies or credentials enter this cache; values are token counts and dates only.
-    name = None
-    try:
-        with tempfile.NamedTemporaryFile('w', dir=os.path.dirname(os.path.abspath(path)), delete=False) as f:
-            name = f.name
-            json.dump(out, f, indent=1)
-            f.write('\n')
-        os.replace(name, path)
-    finally:
-        if name and os.path.exists(name):
-            os.unlink(name)
-    return {k: out[k] for k in ('macbook', 'mini', 'server', 'openrouter') if k in out}
 
 
 # --- drawing ----------------------------------------------------------------------------------------------------
