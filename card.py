@@ -2,7 +2,7 @@
 # Builds card.svg: stack, contributions, languages, merged pull requests and tokens, in schliewesystems.com's phosphor style.
 # Data: GitHub's GraphQL API through the gh CLI, tokenhub on this Mac, the mini and server over ssh, and OpenRouter activity.
 # Usage: python3 card.py   (update.sh loads local.env, runs it every 6 hours and pushes the result)
-import base64, datetime as dt, fcntl, html, http.client, json, os, subprocess, sys, tempfile
+import base64, datetime as dt, fcntl, html, http.client, json, os, subprocess, sys, tempfile, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 LOGIN = 'thecandylane'
@@ -98,6 +98,10 @@ def server_tokens():
     return {name: data.get(name) for name in ('claude', 'codex')}
 
 
+class BadReply(Exception):
+    """OpenRouter answered, but a date or a count is not in a form we know. Its text comes from the reply only."""
+
+
 def activity_days(data, today):
     """OpenRouter aggregates by endpoint. Sum prompt+completion once per completed UTC day."""
     rows = data['data']
@@ -105,14 +109,14 @@ def activity_days(data, today):
         raise ValueError('invalid activity data')
     out = {}
     for row in rows:
-        day = dt.date.fromisoformat(row['date'])
+        day = dt.date.fromisoformat(row['date'][:10])  # the docs show a plain date; a time may follow it
         if not today - dt.timedelta(days=30) <= day < today:
             continue
-        prompt, completion = row['prompt_tokens'], row['completion_tokens']
-        if not all(isinstance(n, int) and not isinstance(n, bool) and n >= 0 for n in (prompt, completion)):
+        prompt, completion = row['prompt_tokens'] or 0, row['completion_tokens'] or 0
+        if not all(isinstance(n, (int, float)) and not isinstance(n, bool) and n >= 0 for n in (prompt, completion)):
             raise ValueError('invalid activity counts')
         # Cached tokens and reasoning tokens are already components of prompt/completion.
-        out[day.isoformat()] = out.get(day.isoformat(), 0) + prompt + completion
+        out[day.isoformat()] = out.get(day.isoformat(), 0) + int(prompt + completion)
     return out
 
 
@@ -127,9 +131,24 @@ def openrouter_tokens():
         response = connection.getresponse()
         if response.status != 200:
             raise RuntimeError(f'OpenRouter HTTP {response.status}')
-        return activity_days(json.load(response), dt.datetime.now(dt.timezone.utc).date())
+        reply = json.load(response)
+        try:
+            return activity_days(reply, dt.datetime.now(dt.timezone.utc).date())
+        except (ValueError, KeyError, TypeError) as e:
+            raise BadReply(f'{type(e).__name__}: {e}') from None
     finally:
         connection.close()
+
+
+def retry(read, tries=3, wait=2):
+    """Run a read again when the connection drops."""
+    for left in range(tries - 1, -1, -1):
+        try:
+            return read()
+        except (OSError, http.client.HTTPException):
+            if not left:
+                raise
+            time.sleep(wait)
 
 
 def tokens(path=None):
@@ -229,10 +248,11 @@ def _update_tokens(out, state):
     update_server(out, state, observed)
     gross = dict(state.get('openrouter_days', {}))
     try:
-        gross.update(openrouter_tokens())  # days outside the rolling 30-day window retain their saved observations
+        gross.update(retry(openrouter_tokens))  # days outside the rolling 30-day window retain their saved observations
         state['openrouter_days'] = gross
     except Exception as e:
-        print('OpenRouter not read:', type(e).__name__, file=sys.stderr)
+        # Only BadReply shows its text: http.client's ValueError for a bad header quotes the header, key included.
+        print('OpenRouter not read:', e if isinstance(e, BadReply) else type(e).__name__, file=sys.stderr)
     if 'openrouter_days' in state and hub_days is not None:
         out['openrouter'] = sum(max(0, count - hub_days.get(day, 0)) for day, count in gross.items())
 

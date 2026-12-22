@@ -1,5 +1,5 @@
 """Offline fixtures for server counting, OpenRouter history and the token display."""
-import contextlib, datetime as dt, io, json, tempfile, unittest
+import contextlib, datetime as dt, io, json, os, tempfile, unittest
 from pathlib import Path
 from unittest.mock import patch
 from xml.etree import ElementTree as ET
@@ -24,6 +24,11 @@ def codex(ts, inp, out):
 
 
 class CardTests(unittest.TestCase):
+    def setUp(self):  # retries never wait here
+        sleep = patch('card.time.sleep')
+        sleep.start()
+        self.addCleanup(sleep.stop)
+
     def test_server_fixture(self):
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp)
@@ -61,6 +66,26 @@ class CardTests(unittest.TestCase):
             method, url = https.return_value.request.call_args.args
             self.assertEqual((method, url), ('GET', '/api/v1/activity'))
             self.assertEqual(https.return_value.request.call_args.kwargs['headers']['Authorization'], 'Bearer fixture-only')
+
+    def test_activity_forms_retry_and_no_key_in_errors(self):
+        # 2026-12-22: the first real run failed with ValueError, and one in three connections dropped
+        today = dt.date(2026, 12, 22)
+        rows = [{'date': '2026-12-21 00:00:00', 'prompt_tokens': 5.0, 'completion_tokens': None}, {'date': '2026-12-21', 'prompt_tokens': 2, 'completion_tokens': 1}]
+        self.assertEqual(card.activity_days({'data': rows}, today), {'2026-12-21': 8})
+        drops = [OSError(), OSError(), {'2026-12-21': 8}]
+        def read():
+            step = drops.pop(0)
+            if isinstance(step, Exception):
+                raise step
+            return step
+        self.assertEqual(card.retry(read, wait=0), {'2026-12-21': 8})
+        err = io.StringIO()
+        with patch('card.macbook_tokens', side_effect=RuntimeError), patch('card.mini_tokens', side_effect=RuntimeError), \
+             patch('card.server_tokens', side_effect=RuntimeError), contextlib.redirect_stderr(err), \
+             patch.dict(os.environ, {'OPENROUTER_MANAGEMENT_KEY': 'secret-key\nx'}):
+            card._update_tokens({}, {})
+        self.assertIn('OpenRouter not read: ValueError', err.getvalue())
+        self.assertNotIn('secret-key', err.getvalue())
 
     def test_cached_sources_and_overlap(self):
         with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stderr(io.StringIO()) as err:
