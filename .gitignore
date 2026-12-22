@@ -1,2 +1,4 @@
 local.env
 *.plist
+tokens.json.lock
+__pycache__/
