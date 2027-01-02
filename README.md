@@ -1,10 +1,10 @@
 <a href="https://schliewesystems.com"><img src="card.svg" alt="Jack Schliewe (thecandylane): stack, contributions, languages, merged pull requests and tokens measured by tokenhub. I build custom, secure hardware and software." width="100%"></a>
 
-My recent specialty is improving agent and human collaboration while developing secure software. Engineer at [FarmMind](https://farmmind.org), builder of [ref-radar](https://ref.lookit.space) on the side, graduating in December with a bachelor's in cybersecurity from LSU.
+My recent specialty is improving agent and human collaboration while developing secure software. Engineer at [FarmMind](https://farmmind.org), builder of [ref-radar](https://ref.lookit.space) on the side, graduated from LSU in December 2026 with a B.S. in computer science, cybersecurity concentration.
 
 ### `01` ref-radar · [ref.lookit.space](https://ref.lookit.space)
 
-Prior art for coding agents. Context7 answers "how do I call this library?". ref-radar answers "who already built this, where do I start reading, and can I reuse it?" Every ref has a why line, start-here paths pinned to a commit, and a reuse verdict from its license. Over 7,600 curated refs across 358 topics, not only AI: databases, security, science, games, finance and the rest.
+Prior art for coding agents. Context7 answers "how do I call this library?". ref-radar answers "who already built this, where do I start reading, and can I reuse it?" Every ref has a why line, start-here paths pinned to a commit, and a reuse verdict from its license. Over 27,000 refs across 499 topics, not only AI: databases, security, science, games, finance and the rest.
 
 ```sh
 claude mcp add --transport http ref-radar https://ref.lookit.space/mcp
@@ -16,7 +16,7 @@ No install and no account for reading. The catalog is exported every night to [r
 
 | | |
 |---|---|
-| **[The Bakery](https://github.com/thecandylane/thebakery)** | A desktop workspace for building software with AI agents: IDE, container manager and git client in one app. A Rust daemon owns the event log, git and every sign-in. Agents run in sandboxed rooms that never hold a real credential; the node swaps the real one in at the room's door. |
+| **[The Bakery](https://bakery.lookit.space)** | An operating system for work in one window: projects, the coding agents working in them, and docs, sheets and small apps beside them. Agents run inside the system's own sandbox and ask before they reach a new host. TypeScript. [Source](https://github.com/thecandylane/thebakery). |
 | **[tokenhub](https://github.com/thecandylane/tokenhub)** | A local proxy that logs token usage for Claude Code, Codex, Grok Build, omp, OpenRouter and Ollama to SQLite, with a macOS menu bar plugin. Headers and bodies pass through untouched, so it holds no keys. |
 | **The private brain** | My agents' shared memory: notes from every project and private refs in a knowledge graph on a Mac mini, searched by BM25 and vectors fused with RRF, served over MCP to my own tailnet only. Agents search it before they investigate and write back what they learn. Not public, on purpose. |
 | **[schliewesystems.com](https://schliewesystems.com)** | Next.js on Cloudflare Workers with a phosphor terminal, an agent CTF, a small JavaScript VM with planted exploit labs, and in-browser security tools. [Source](https://github.com/thecandylane/jack-site). |
